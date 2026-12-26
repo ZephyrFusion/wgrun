@@ -1,0 +1,4 @@
+sockmark.bpf.o
+wgrun
+wgrun-daemon
+*.o
