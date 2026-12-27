@@ -22,6 +22,8 @@
 #define MARK        0x1
 #define TABLE_ID    100
 #define RULE_PREF   30000
+#define DNS_ADDR    "1.1.1.1"
+#define NFT_TABLE   "wgrun"
 #define CGROUP_PATH "/sys/fs/cgroup/wgrun"
 #define SOCK_PATH   "/run/wgrun.sock"
 #define BPF_OBJ     "/usr/local/lib/wgrun/sockmark.bpf.o"
@@ -133,6 +135,37 @@ static void del_rules(void)
     run_ignore("ip -6 rule del pref 29002 2>/dev/null");
 }
 
+static void del_dns(void)
+{
+    run_ignore("nft delete table inet %s 2>/dev/null", NFT_TABLE);
+}
+
+/* 纯 IPv4 + 固定 DNS：wgrun 进程的所有 DNS 查询都被 DNAT 到 DNS_ADDR（走隧道出口） */
+static int setup_dns(void)
+{
+    del_dns();
+    FILE *p = popen("nft -f -", "w");
+    if (!p) {
+        fprintf(stderr, "wgrun-daemon: popen nft: %s\n", strerror(errno));
+        return -1;
+    }
+    fprintf(p,
+            "table inet %s {\n"
+            "    chain dns_out {\n"
+            "        type nat hook output priority -100; policy accept;\n"
+            "        meta mark 0x%x meta nfproto ipv4 udp dport 53 dnat ip to %s:53\n"
+            "        meta mark 0x%x meta nfproto ipv4 tcp dport 53 dnat ip to %s:53\n"
+            "    }\n"
+            "}\n",
+            NFT_TABLE, MARK, DNS_ADDR, MARK, DNS_ADDR);
+    int rc = pclose(p);
+    if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) != 0) {
+        fprintf(stderr, "wgrun-daemon: failed to load nft dns rules\n");
+        return -1;
+    }
+    return 0;
+}
+
 static int setup_routes(void)
 {
     del_rules();
@@ -140,16 +173,15 @@ static int setup_routes(void)
         fprintf(stderr, "wgrun-daemon: failed to set ipv4 default route\n");
         return -1;
     }
-    if (run("ip -6 route replace default dev %s table %d", IFACE, TABLE_ID) != 0) {
-        fprintf(stderr, "wgrun-daemon: failed to set ipv6 default route\n");
+    /* 纯 IPv4：表 100 里不再有 IPv6 隧道路由，wgrun 进程的 IPv6 一律不可达 */
+    if (run("ip -6 route replace unreachable default table %d", TABLE_ID) != 0) {
+        fprintf(stderr, "wgrun-daemon: failed to set ipv6 unreachable route\n");
         return -1;
     }
     /* 私有地址/本地网段仍走 main，不送进隧道 */
     run_ignore("ip rule add to 10.0.0.0/8 lookup main pref 29001 2>/dev/null");
     run_ignore("ip rule add to 172.16.0.0/12 lookup main pref 29002 2>/dev/null");
     run_ignore("ip rule add to 192.168.0.0/16 lookup main pref 29003 2>/dev/null");
-    run_ignore("ip -6 rule add to fd00::/8 lookup main pref 29001 2>/dev/null");
-    run_ignore("ip -6 rule add to fe80::/10 lookup main pref 29002 2>/dev/null");
 
     if (run("ip rule add fwmark 0x%x lookup %d pref %d", MARK, TABLE_ID, RULE_PREF) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to add ipv4 fwmark rule\n");
@@ -230,8 +262,9 @@ static void cleanup(void)
     if (cg_fd >= 0) { close(cg_fd); cg_fd = -1; }
     if (obj) { bpf_object__close(obj); obj = NULL; prog_fd = -1; }
     del_rules();
+    del_dns();
     run_ignore("ip route del default dev %s table %d 2>/dev/null", IFACE, TABLE_ID);
-    run_ignore("ip -6 route del default dev %s table %d 2>/dev/null", IFACE, TABLE_ID);
+    run_ignore("ip -6 route del unreachable default table %d 2>/dev/null", TABLE_ID);
     if (rmdir(CGROUP_PATH) < 0 && errno != ENOENT)
         fprintf(stderr, "wgrun-daemon: rmdir %s left in place: %s\n", CGROUP_PATH, strerror(errno));
 }
@@ -246,10 +279,11 @@ int main(void)
     if (setup_cgroup() < 0) return 1;
     if (setup_bpf() < 0) { cleanup(); return 1; }
     if (setup_routes() < 0) { cleanup(); return 1; }
+    if (setup_dns() < 0) { cleanup(); return 1; }
     if (setup_socket() < 0) { cleanup(); return 1; }
 
-    fprintf(stderr, "wgrun-daemon: ready iface=%s mark=0x%x table=%d pref=%d cgroup=%s sock=%s\n",
-            IFACE, MARK, TABLE_ID, RULE_PREF, CGROUP_PATH, SOCK_PATH);
+    fprintf(stderr, "wgrun-daemon: ready iface=%s mark=0x%x table=%d pref=%d dns=%s cgroup=%s sock=%s\n",
+            IFACE, MARK, TABLE_ID, RULE_PREF, DNS_ADDR, CGROUP_PATH, SOCK_PATH);
 
     unsigned int last_idx = if_nametoindex(IFACE);
     while (!stop_flag) {
@@ -262,7 +296,7 @@ int main(void)
         unsigned int idx = if_nametoindex(IFACE);
         if (idx != last_idx) {
             if (idx > 0 && iface_is_up()) {
-                if (setup_routes() == 0) {
+                if (setup_routes() == 0 && setup_dns() == 0) {
                     fprintf(stderr, "wgrun-daemon: %s recreated (ifindex %u), routes reapplied\n",
                             IFACE, idx);
                     last_idx = idx;

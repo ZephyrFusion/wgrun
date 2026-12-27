@@ -18,9 +18,12 @@ wgrun sudo apt update
    - 创建 cgroup `/sys/fs/cgroup/wgrun`；
    - 将 `sockmark.bpf.o` 中的 `cgroup/sock_create` 程序 attach 到该 cgroup；
    - 在指定接口（默认 `wg1`）上配置策略路由：
-     - 路由表 `100`：默认路由指向隧道接口（IPv4 + IPv6）；
-     - `fwmark 0x1 lookup 100 pref 30000`；
-     - 私有/本地网段（`10/8`、`172.16/12`、`192.168/16`、`fd00::/8`、`fe80::/10`）仍走 `main` 表，不进隧道；
+     - 路由表 `100`：IPv4 默认路由指向隧道接口；IPv6 为 `unreachable`（纯 IPv4，不进隧道）；
+     - `fwmark 0x1 lookup 100 pref 30000`（IPv4/IPv6 各一条，IPv6 命中 `unreachable` 立即失败）；
+     - 私有/本地网段（`10/8`、`172.16/12`、`192.168/16`）仍走 `main` 表，不进隧道；
+   - 加载独立的 nftables 表 `inet wgrun`，把带 `mark 0x1` 的 DNS 请求（UDP/TCP 53）
+     全部 DNAT 到 `1.1.1.1:53`，因此 wgrun 进程无论 `/etc/resolv.conf` 里配的是什么
+     DNS 服务器，实际查询都走隧道出口的 `1.1.1.1`；
    - 监听 Unix socket `/run/wgrun.sock`；
    - 当隧道接口被重建（ifindex 变化）时自动重下路由规则。
 2. BPF 程序对所有在该 cgroup 中创建的 socket 设置 `SO_MARK=1`，配合 fwmark 策略路由实现分流。
@@ -30,7 +33,11 @@ wgrun sudo apt update
    - 客户端随后 `execvp` 目标命令，子进程自动继承 cgroup 与 eBPF 标记。
 
 因为 cgroup 归属是按进程继承的，所以无需 `LD_PRELOAD`，也支持静态链接程序（Go 等）以及
-ICMP/UDP/TCP/QUIC；DNS 请求也随进程走隧道。
+ICMP/UDP/TCP/QUIC；DNS 请求也随进程走隧道，并被强制指向 `1.1.1.1`。
+
+对 wgrun 进程强制 **纯 IPv4**：表 `100` 里的 IPv6 路由是 `unreachable`，因此 `AF_INET6`
+的 `connect()` 会立刻返回 `ENETUNREACH` / `EHOSTUNREACH`，程序会自动回落到 IPv4，
+不会出现 IPv6 直连绕出隧道的情况。非 wgrun 进程的 IPv6 完全不受影响。
 
 ## 构建
 
@@ -72,6 +79,8 @@ sudo /usr/local/lib/wgrun/wgrun-daemon
 | fwmark | `0x1` |
 | 路由表 | `100` |
 | 规则优先级 | `30000`（本地网段例外 `29001`–`29003`） |
+| DNS | `1.1.1.1:53`（UDP/TCP，DNAT，仅 IPv4） |
+| nftables 表 | `inet wgrun`（退出时删除） |
 | cgroup | `/sys/fs/cgroup/wgrun` |
 | 控制 socket | `/run/wgrun.sock` |
 | BPF 对象 | `/usr/local/lib/wgrun/sockmark.bpf.o` |
@@ -84,3 +93,5 @@ sudo /usr/local/lib/wgrun/wgrun-daemon
   放入 cgroup 走隧道；请按需收紧权限或限制访问。
 - daemon 需要 root 权限（创建 cgroup、attach BPF、修改路由/规则）。
 - 私有地址段被强制排除在隧道外；若需要让私有地址走隧道，需自行修改 `setup_routes()`。
+- DNS 拦截依赖 `nft`（nftables）；没有 nft 时 daemon 会启动失败。若只想保留隧道而不改 DNS，
+  可跳过 `setup_dns()`。
