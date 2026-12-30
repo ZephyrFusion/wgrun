@@ -18,11 +18,11 @@ wgrun sudo apt update
    - 创建 cgroup `/sys/fs/cgroup/wgrun`；
    - 将 `sockmark.bpf.o` 中的 `cgroup/sock_create` 程序 attach 到该 cgroup；
    - 在指定接口（默认 `wg1`）上配置策略路由：
-     - 路由表 `100`：IPv4 默认路由指向隧道接口；IPv6 为 `unreachable`（纯 IPv4，不进隧道）；
-     - `fwmark 0x1 lookup 100 pref 30000`（IPv4/IPv6 各一条，IPv6 命中 `unreachable` 立即失败）；
+     - 路由表 `100`：IPv4 和 IPv6 默认路由都指向隧道接口（`default dev wg1`）；
+     - `fwmark 0x1 lookup 100 pref 30000`（IPv4/IPv6 各一条）；
      - 私有/本地网段（`10/8`、`172.16/12`、`192.168/16`）仍走 `main` 表，不进隧道；
    - 加载独立的 nftables 表 `inet wgrun`，把带 `mark 0x1` 的 DNS 请求（UDP/TCP 53）
-     全部 DNAT 到 `1.1.1.1:53`，因此 wgrun 进程无论 `/etc/resolv.conf` 里配的是什么
+     全部 DNAT 到 `1.1.1.1:53`（IPv6 的 DNS 查询 DNAT 到 `[2606:4700:4700::1111]:53`），因此 wgrun 进程无论 `/etc/resolv.conf` 里配的是什么
      DNS 服务器，实际查询都走隧道出口的 `1.1.1.1`；
    - 监听 Unix socket `/run/wgrun.sock`；
    - 当隧道接口被重建（ifindex 变化）时自动重下路由规则。
@@ -35,9 +35,9 @@ wgrun sudo apt update
 因为 cgroup 归属是按进程继承的，所以无需 `LD_PRELOAD`，也支持静态链接程序（Go 等）以及
 ICMP/UDP/TCP/QUIC；DNS 请求也随进程走隧道，并被强制指向 `1.1.1.1`。
 
-对 wgrun 进程强制 **纯 IPv4**：表 `100` 里的 IPv6 路由是 `unreachable`，因此 `AF_INET6`
-的 `connect()` 会立刻返回 `ENETUNREACH` / `EHOSTUNREACH`，程序会自动回落到 IPv4，
-不会出现 IPv6 直连绕出隧道的情况。非 wgrun 进程的 IPv6 完全不受影响。
+IPv4 和 IPv6 都走隧道（出口取决于 tunnel 服务端，本机部署下 raye 的 IPv4 `144.34.131.147` /
+IPv6 `2607:8700:5500:9e1::2`）。隧道端不支持 IPv6 时 `AF_INET6` 连接会失败，请用 IPv4；
+非 wgrun 进程的 IPv6 完全不受影响。
 
 ## 构建
 

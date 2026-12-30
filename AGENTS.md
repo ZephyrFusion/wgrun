@@ -27,10 +27,12 @@
 
 - 新增/修改策略路由：看 `setup_routes()` 与 `del_rules()`，两者必须成对更新，避免残留规则。
 - DNS / IPv6 策略：`setup_dns()` 用独立 nft 表 `inet wgrun`（优先于 OUTPUT，nat 钩子）
-  把 `mark 0x1` 的 UDP/TCP 53 包 DNAT 到 `DNS_ADDR`；`del_dns()` 删表。IPv6 通过在表 `100`
-  里放 `unreachable` 默认路由实现（不建 v6 隧道路由、也不建 v6 私有网段例外规则）。
+  把 `mark 0x1` 的 UDP/TCP 53 包 DNAT 到 `DNS_ADDR`（v4）/ `DNS_ADDR6`（v6）；`del_dns()` 删表。
+  IPv6 现在也走隧道：表 `100` 里放 `default dev wg1`（`ip -6 route replace default dev wg1 table 100`），
+  不再用 `unreachable`（仍不建 v6 私有网段例外规则）。
   改动后需验证：`wgrun dig @<任意服务器>` 的查询实际出口是隧道（可用 `whoami.cloudflare`
-  CH TXT 看客户端 IP），`wgrun curl -6` 立即失败，而未用 wgrun 的进程 IPv6/DNS 不受影响。
+  CH TXT 看客户端 IP），`wgrun curl -6 https://ifconfig.co/json` 应出 raye 的 IPv6 出口
+  （`2607:8700:5500:9e1::2`），而未用 wgrun 的进程 IPv6/DNS 不受影响（本机原生 `240e:...`）。
 - 新增控制命令：扩展 `wgrun-daemon.c` 的 `handle_client()` 协议，并同步 `wgrun.c`。
 - 权限相关逻辑：daemon 使用 `SO_PEERCRED` 获取客户端 PID，写入 `cgroup.procs`。
 - 接口重建自愈：`main()` 循环中轮询 `if_nametoindex(IFACE)`，变化时重下路由。

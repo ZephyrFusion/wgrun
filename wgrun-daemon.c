@@ -23,6 +23,7 @@
 #define TABLE_ID    100
 #define RULE_PREF   30000
 #define DNS_ADDR    "1.1.1.1"
+#define DNS_ADDR6   "2606:4700:4700::1111"
 #define NFT_TABLE   "wgrun"
 #define CGROUP_PATH "/sys/fs/cgroup/wgrun"
 #define SOCK_PATH   "/run/wgrun.sock"
@@ -140,7 +141,7 @@ static void del_dns(void)
     run_ignore("nft delete table inet %s 2>/dev/null", NFT_TABLE);
 }
 
-/* 纯 IPv4 + 固定 DNS：wgrun 进程的所有 DNS 查询都被 DNAT 到 DNS_ADDR（走隧道出口） */
+/* 固定 DNS：wgrun 进程的所有 DNS 查询（v4/v6）都被 DNAT 到 DNS_ADDR/DNS_ADDR6（走隧道出口） */
 static int setup_dns(void)
 {
     del_dns();
@@ -155,9 +156,12 @@ static int setup_dns(void)
             "        type nat hook output priority -100; policy accept;\n"
             "        meta mark 0x%x meta nfproto ipv4 udp dport 53 dnat ip to %s:53\n"
             "        meta mark 0x%x meta nfproto ipv4 tcp dport 53 dnat ip to %s:53\n"
+            "        meta mark 0x%x meta nfproto ipv6 udp dport 53 dnat ip6 to [%s]:53\n"
+            "        meta mark 0x%x meta nfproto ipv6 tcp dport 53 dnat ip6 to [%s]:53\n"
             "    }\n"
             "}\n",
-            NFT_TABLE, MARK, DNS_ADDR, MARK, DNS_ADDR);
+            NFT_TABLE, MARK, DNS_ADDR, MARK, DNS_ADDR,
+            MARK, DNS_ADDR6, MARK, DNS_ADDR6);
     int rc = pclose(p);
     if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to load nft dns rules\n");
@@ -173,9 +177,9 @@ static int setup_routes(void)
         fprintf(stderr, "wgrun-daemon: failed to set ipv4 default route\n");
         return -1;
     }
-    /* 纯 IPv4：表 100 里不再有 IPv6 隧道路由，wgrun 进程的 IPv6 一律不可达 */
-    if (run("ip -6 route replace unreachable default table %d", TABLE_ID) != 0) {
-        fprintf(stderr, "wgrun-daemon: failed to set ipv6 unreachable route\n");
+    /* IPv6 也走隧道（wg1 的 raye peer AllowedIPs 已含 ::/0，raye 侧 SNAT 出 IPv6 公网） */
+    if (run("ip -6 route replace default dev %s table %d", IFACE, TABLE_ID) != 0) {
+        fprintf(stderr, "wgrun-daemon: failed to set ipv6 default route\n");
         return -1;
     }
     /* 私有地址/本地网段仍走 main，不送进隧道 */
@@ -264,6 +268,7 @@ static void cleanup(void)
     del_rules();
     del_dns();
     run_ignore("ip route del default dev %s table %d 2>/dev/null", IFACE, TABLE_ID);
+    run_ignore("ip -6 route del default dev %s table %d 2>/dev/null", IFACE, TABLE_ID);
     run_ignore("ip -6 route del unreachable default table %d 2>/dev/null", TABLE_ID);
     if (rmdir(CGROUP_PATH) < 0 && errno != ENOENT)
         fprintf(stderr, "wgrun-daemon: rmdir %s left in place: %s\n", CGROUP_PATH, strerror(errno));
