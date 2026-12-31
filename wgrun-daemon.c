@@ -17,9 +17,11 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "fwmark.h"
+#include <getopt.h>
+#include <stdint.h>
 
-#define IFACE       "wg1"
+#define DEFAULT_IFACE  "wg1"
+#define DEFAULT_FWMARK 0x4604d76dU
 #define TABLE_ID    100
 #define RULE_PREF   30000
 #define DNS_ADDR    "1.1.1.1"
@@ -29,6 +31,8 @@
 #define SOCK_PATH   "/run/wgrun.sock"
 #define BPF_OBJ     "/usr/local/lib/wgrun/sockmark.bpf.o"
 
+static const char *iface = DEFAULT_IFACE;
+static uint32_t fwmark = DEFAULT_FWMARK;
 static volatile sig_atomic_t stop_flag;
 static struct bpf_object *obj;
 static int prog_fd = -1;
@@ -62,13 +66,13 @@ static void run_ignore(const char *fmt, ...)
 
 static int iface_is_up(void)
 {
-    int idx = if_nametoindex(IFACE);
+    int idx = if_nametoindex(iface);
     if (idx <= 0) return 0;
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return 0;
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
-    strncpy(ifr.ifr_name, IFACE, IFNAMSIZ - 1);
+    strncpy(ifr.ifr_name, iface, IFNAMSIZ - 1);
     int up = (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) && (ifr.ifr_flags & IFF_UP);
     close(fd);
     return up;
@@ -101,6 +105,12 @@ static int setup_bpf(void)
     if (libbpf_get_error(obj)) {
         fprintf(stderr, "wgrun-daemon: open bpf object failed\n");
         obj = NULL;
+        return -1;
+    }
+    /* fwmark is the only variable in sockmark.bpf.c's .rodata. */
+    struct bpf_map *rodata = bpf_object__find_map_by_name(obj, ".rodata");
+    if (!rodata || bpf_map__set_initial_value(rodata, &fwmark, sizeof(fwmark))) {
+        fprintf(stderr, "wgrun-daemon: cannot set fwmark; check %s version\n", BPF_OBJ);
         return -1;
     }
     if (bpf_object__load(obj)) {
@@ -160,8 +170,8 @@ static int setup_dns(void)
             "        meta mark 0x%x meta nfproto ipv6 tcp dport 53 dnat ip6 to [%s]:53\n"
             "    }\n"
             "}\n",
-            NFT_TABLE, WGRUN_FWMARK, DNS_ADDR, WGRUN_FWMARK, DNS_ADDR,
-            WGRUN_FWMARK, DNS_ADDR6, WGRUN_FWMARK, DNS_ADDR6);
+            NFT_TABLE, fwmark, DNS_ADDR, fwmark, DNS_ADDR,
+            fwmark, DNS_ADDR6, fwmark, DNS_ADDR6);
     int rc = pclose(p);
     if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to load nft dns rules\n");
@@ -173,12 +183,12 @@ static int setup_dns(void)
 static int setup_routes(void)
 {
     del_rules();
-    if (run("ip route replace default dev %s table %d", IFACE, TABLE_ID) != 0) {
+    if (run("ip route replace default dev %s table %d", iface, TABLE_ID) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to set ipv4 default route\n");
         return -1;
     }
-    /* IPv6 也走隧道（wg1 的 raye peer AllowedIPs 已含 ::/0，raye 侧 SNAT 出 IPv6 公网） */
-    if (run("ip -6 route replace default dev %s table %d", IFACE, TABLE_ID) != 0) {
+    /* IPv6 也走隧道，需配置 ::/0 */
+    if (run("ip -6 route replace default dev %s table %d", iface, TABLE_ID) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to set ipv6 default route\n");
         return -1;
     }
@@ -187,11 +197,11 @@ static int setup_routes(void)
     run_ignore("ip rule add to 172.16.0.0/12 lookup main pref 29002 2>/dev/null");
     run_ignore("ip rule add to 192.168.0.0/16 lookup main pref 29003 2>/dev/null");
 
-    if (run("ip rule add fwmark 0x%x lookup %d pref %d", WGRUN_FWMARK, TABLE_ID, RULE_PREF) != 0) {
+    if (run("ip rule add fwmark 0x%x lookup %d pref %d", fwmark, TABLE_ID, RULE_PREF) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to add ipv4 fwmark rule\n");
         return -1;
     }
-    if (run("ip -6 rule add fwmark 0x%x lookup %d pref %d", WGRUN_FWMARK, TABLE_ID, RULE_PREF) != 0) {
+    if (run("ip -6 rule add fwmark 0x%x lookup %d pref %d", fwmark, TABLE_ID, RULE_PREF) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to add ipv6 fwmark rule\n");
         return -1;
     }
@@ -267,15 +277,69 @@ static void cleanup(void)
     if (obj) { bpf_object__close(obj); obj = NULL; prog_fd = -1; }
     del_rules();
     del_dns();
-    run_ignore("ip route del default dev %s table %d 2>/dev/null", IFACE, TABLE_ID);
-    run_ignore("ip -6 route del default dev %s table %d 2>/dev/null", IFACE, TABLE_ID);
+    run_ignore("ip route del default dev %s table %d 2>/dev/null", iface, TABLE_ID);
+    run_ignore("ip -6 route del default dev %s table %d 2>/dev/null", iface, TABLE_ID);
     run_ignore("ip -6 route del unreachable default table %d 2>/dev/null", TABLE_ID);
     if (rmdir(CGROUP_PATH) < 0 && errno != ENOENT)
         fprintf(stderr, "wgrun-daemon: rmdir %s left in place: %s\n", CGROUP_PATH, strerror(errno));
 }
 
-int main(void)
+static void usage(FILE *out)
 {
+    fprintf(out, "Usage: wgrun-daemon [--iface NAME] [--fwmark NUMBER]\n"
+                 "Defaults: --iface %s --fwmark 0x%x (decimal or hex, nonzero)\n",
+            DEFAULT_IFACE, DEFAULT_FWMARK);
+}
+
+static int parse_args(int argc, char **argv)
+{
+    static const struct option options[] = {
+        {"iface", required_argument, NULL, 'i'},
+        {"fwmark", required_argument, NULL, 'm'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    int opt;
+    while ((opt = getopt_long(argc, argv, "i:m:h", options, NULL)) != -1) {
+        switch (opt) {
+        case 'i': {
+            /* The name is interpolated into shell commands. */
+            const char *valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+            size_t len = strlen(optarg);
+            if (!len || len >= IFNAMSIZ || optarg[0] == '-' || strspn(optarg, valid) != len ||
+                !strcmp(optarg, ".") || !strcmp(optarg, "..")) {
+                fprintf(stderr, "wgrun-daemon: invalid interface name\n");
+                return -1;
+            }
+            iface = optarg;
+            break;
+        }
+        case 'm': {
+            char *end;
+            int base = !strncasecmp(optarg, "0x", 2) ? 16 : 10;
+            errno = 0;
+            unsigned long value = strtoul(optarg, &end, base);
+            if (errno || optarg[0] < '0' || optarg[0] > '9' || *end || !value || value > UINT32_MAX) {
+                fprintf(stderr, "wgrun-daemon: invalid fwmark\n");
+                return -1;
+            }
+            fwmark = (uint32_t)value;
+            break;
+        }
+        case 'h': usage(stdout); exit(0);
+        default: return -1;
+        }
+    }
+    return optind == argc ? 0 : -1;
+}
+
+int main(int argc, char **argv)
+{
+    if (parse_args(argc, argv) < 0) {
+        usage(stderr);
+        return 2;
+    }
+
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -288,22 +352,22 @@ int main(void)
     if (setup_socket() < 0) { cleanup(); return 1; }
 
     fprintf(stderr, "wgrun-daemon: ready iface=%s mark=0x%x table=%d pref=%d dns=%s cgroup=%s sock=%s\n",
-            IFACE, WGRUN_FWMARK, TABLE_ID, RULE_PREF, DNS_ADDR, CGROUP_PATH, SOCK_PATH);
+            iface, fwmark, TABLE_ID, RULE_PREF, DNS_ADDR, CGROUP_PATH, SOCK_PATH);
 
-    unsigned int last_idx = if_nametoindex(IFACE);
+    unsigned int last_idx = if_nametoindex(iface);
     while (!stop_flag) {
         struct pollfd pfd = { .fd = listen_fd, .events = POLLIN };
         int pr = poll(&pfd, 1, 500);
         if (pr > 0 && (pfd.revents & POLLIN))
             handle_client();
 
-        /* wg1 被重建（ifindex 变化）时，重新下发路由规则 */
-        unsigned int idx = if_nametoindex(IFACE);
+        /* 隧道接口被重建（ifindex 变化）时，重新下发路由规则 */
+        unsigned int idx = if_nametoindex(iface);
         if (idx != last_idx) {
             if (idx > 0 && iface_is_up()) {
                 if (setup_routes() == 0 && setup_dns() == 0) {
                     fprintf(stderr, "wgrun-daemon: %s recreated (ifindex %u), routes reapplied\n",
-                            IFACE, idx);
+                            iface, idx);
                     last_idx = idx;
                 }
             } else if (idx == 0) {

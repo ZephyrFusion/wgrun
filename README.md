@@ -2,7 +2,7 @@
 
 `wgrun` 是一个基于 eBPF 的“按进程走隧道的网络出口”工具。
 
-用法是在命令前加 `wgrun`，该命令及其所有子进程新建的 socket 会自动打上 `SO_MARK=0x4604d76d`，
+用法是在命令前加 `wgrun`，该命令及其所有子进程新建的 socket 会自动打上 `SO_MARK`（默认 `0x4604d76d`），
 随后被策略路由送进指定的 WireGuard 接口；其他进程完全不受影响。
 
 ```bash
@@ -26,7 +26,7 @@ wgrun sudo apt update
      DNS 服务器，实际查询都走隧道出口的 `1.1.1.1`；
    - 监听 Unix socket `/run/wgrun.sock`；
    - 当隧道接口被重建（ifindex 变化）时自动重下路由规则。
-2. BPF 程序对所有在该 cgroup 中创建的 socket 设置 `SO_MARK=0x4604d76d`，配合 fwmark 策略路由实现分流。
+2. BPF 程序对所有在该 cgroup 中创建的 socket 设置 `SO_MARK`（默认 `0x4604d76d`），配合 fwmark 策略路由实现分流。
 3. **wgrun** 是一个很小的客户端：
    - 通过 Unix socket 告诉 daemon “把我的 PID 加入 cgroup”；
    - daemon 用 `SO_PEERCRED` 校验来者身份并写入 `cgroup.procs`；
@@ -71,7 +71,20 @@ sudo /usr/local/lib/wgrun/wgrun-daemon
 通常由进程管理工具（如服务管理器）拉起该 daemon。停止时（SIGTERM/SIGINT）它会删除策略路由、
 卸载 BPF 程序并移除 cgroup。
 
-## 路径与常量
+## 启动参数
+
+```bash
+sudo /usr/local/lib/wgrun/wgrun-daemon --iface wg0 --fwmark 0x1234
+```
+
+- `--iface`（`-i`）：隧道接口名，最多 15 个字符，支持字母、数字、`_`、`.`、`-`，不能以 `-` 开头。daemon 等待接口启用。
+- `--fwmark`（`-m`）：非零 32 位无符号整数，支持十进制或 `0x` 前缀的十六进制。请选择未被其他路由策略占用的值。
+- 两项可分别省略，默认值见下表。`--help` 显示用法。
+
+首次升级需同时安装 daemon 和 BPF 对象。之后修改服务启动参数并重启即可，无需重新编译。
+更换 fwmark 后，旧 socket 仍持有原标记，不再匹配新规则，请重建连接。
+
+## 路径与默认值
 
 | 项目 | 值 |
 | --- | --- |
@@ -85,7 +98,7 @@ sudo /usr/local/lib/wgrun/wgrun-daemon
 | 控制 socket | `/run/wgrun.sock` |
 | BPF 对象 | `/usr/local/lib/wgrun/sockmark.bpf.o` |
 
-fwmark 在 `fwmark.h` 中定义，修改后须同时重新编译并安装 daemon 和 BPF 对象。其余常量在 `wgrun-daemon.c` 顶部，修改后需重新编译。
+除接口和 fwmark 外，其余常量在 `wgrun-daemon.c` 顶部，修改后需重新编译。
 
 ## 注意
 
