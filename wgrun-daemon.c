@@ -17,9 +17,9 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "fwmark.h"
 
 #define IFACE       "wg1"
-#define MARK        0x1
 #define TABLE_ID    100
 #define RULE_PREF   30000
 #define DNS_ADDR    "1.1.1.1"
@@ -160,8 +160,8 @@ static int setup_dns(void)
             "        meta mark 0x%x meta nfproto ipv6 tcp dport 53 dnat ip6 to [%s]:53\n"
             "    }\n"
             "}\n",
-            NFT_TABLE, MARK, DNS_ADDR, MARK, DNS_ADDR,
-            MARK, DNS_ADDR6, MARK, DNS_ADDR6);
+            NFT_TABLE, WGRUN_FWMARK, DNS_ADDR, WGRUN_FWMARK, DNS_ADDR,
+            WGRUN_FWMARK, DNS_ADDR6, WGRUN_FWMARK, DNS_ADDR6);
     int rc = pclose(p);
     if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to load nft dns rules\n");
@@ -187,11 +187,11 @@ static int setup_routes(void)
     run_ignore("ip rule add to 172.16.0.0/12 lookup main pref 29002 2>/dev/null");
     run_ignore("ip rule add to 192.168.0.0/16 lookup main pref 29003 2>/dev/null");
 
-    if (run("ip rule add fwmark 0x%x lookup %d pref %d", MARK, TABLE_ID, RULE_PREF) != 0) {
+    if (run("ip rule add fwmark 0x%x lookup %d pref %d", WGRUN_FWMARK, TABLE_ID, RULE_PREF) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to add ipv4 fwmark rule\n");
         return -1;
     }
-    if (run("ip -6 rule add fwmark 0x%x lookup %d pref %d", MARK, TABLE_ID, RULE_PREF) != 0) {
+    if (run("ip -6 rule add fwmark 0x%x lookup %d pref %d", WGRUN_FWMARK, TABLE_ID, RULE_PREF) != 0) {
         fprintf(stderr, "wgrun-daemon: failed to add ipv6 fwmark rule\n");
         return -1;
     }
@@ -288,7 +288,7 @@ int main(void)
     if (setup_socket() < 0) { cleanup(); return 1; }
 
     fprintf(stderr, "wgrun-daemon: ready iface=%s mark=0x%x table=%d pref=%d dns=%s cgroup=%s sock=%s\n",
-            IFACE, MARK, TABLE_ID, RULE_PREF, DNS_ADDR, CGROUP_PATH, SOCK_PATH);
+            IFACE, WGRUN_FWMARK, TABLE_ID, RULE_PREF, DNS_ADDR, CGROUP_PATH, SOCK_PATH);
 
     unsigned int last_idx = if_nametoindex(IFACE);
     while (!stop_flag) {

@@ -2,7 +2,7 @@
 
 `wgrun` 是一个基于 eBPF 的“按进程走隧道的网络出口”工具。
 
-用法是在命令前加 `wgrun`，该命令及其所有子进程新建的 socket 会自动打上 `SO_MARK=1`，
+用法是在命令前加 `wgrun`，该命令及其所有子进程新建的 socket 会自动打上 `SO_MARK=0x4604d76d`，
 随后被策略路由送进指定的 WireGuard 接口；其他进程完全不受影响。
 
 ```bash
@@ -19,14 +19,14 @@ wgrun sudo apt update
    - 将 `sockmark.bpf.o` 中的 `cgroup/sock_create` 程序 attach 到该 cgroup；
    - 在指定接口（默认 `wg1`）上配置策略路由：
      - 路由表 `100`：IPv4 和 IPv6 默认路由都指向隧道接口（`default dev wg1`）；
-     - `fwmark 0x1 lookup 100 pref 30000`（IPv4/IPv6 各一条）；
+     - `fwmark 0x4604d76d lookup 100 pref 30000`（IPv4/IPv6 各一条）；
      - 私有/本地网段（`10/8`、`172.16/12`、`192.168/16`）仍走 `main` 表，不进隧道；
-   - 加载独立的 nftables 表 `inet wgrun`，把带 `mark 0x1` 的 DNS 请求（UDP/TCP 53）
+   - 加载独立的 nftables 表 `inet wgrun`，把带 `mark 0x4604d76d` 的 DNS 请求（UDP/TCP 53）
      全部 DNAT 到 `1.1.1.1:53`（IPv6 的 DNS 查询 DNAT 到 `[2606:4700:4700::1111]:53`），因此 wgrun 进程无论 `/etc/resolv.conf` 里配的是什么
      DNS 服务器，实际查询都走隧道出口的 `1.1.1.1`；
    - 监听 Unix socket `/run/wgrun.sock`；
    - 当隧道接口被重建（ifindex 变化）时自动重下路由规则。
-2. BPF 程序对所有在该 cgroup 中创建的 socket 设置 `SO_MARK=1`，配合 fwmark 策略路由实现分流。
+2. BPF 程序对所有在该 cgroup 中创建的 socket 设置 `SO_MARK=0x4604d76d`，配合 fwmark 策略路由实现分流。
 3. **wgrun** 是一个很小的客户端：
    - 通过 Unix socket 告诉 daemon “把我的 PID 加入 cgroup”；
    - daemon 用 `SO_PEERCRED` 校验来者身份并写入 `cgroup.procs`；
@@ -76,7 +76,7 @@ sudo /usr/local/lib/wgrun/wgrun-daemon
 | 项目 | 值 |
 | --- | --- |
 | 隧道接口 | `wg1` |
-| fwmark | `0x1` |
+| fwmark | `0x4604d76d` |
 | 路由表 | `100` |
 | 规则优先级 | `30000`（本地网段例外 `29001`–`29003`） |
 | DNS | `1.1.1.1:53`（UDP/TCP，DNAT，仅 IPv4） |
@@ -85,7 +85,7 @@ sudo /usr/local/lib/wgrun/wgrun-daemon
 | 控制 socket | `/run/wgrun.sock` |
 | BPF 对象 | `/usr/local/lib/wgrun/sockmark.bpf.o` |
 
-以上常量目前写死在 `wgrun-daemon.c` 顶部，修改后需重新编译。
+fwmark 在 `fwmark.h` 中定义，修改后须同时重新编译并安装 daemon 和 BPF 对象。其余常量在 `wgrun-daemon.c` 顶部，修改后需重新编译。
 
 ## 注意
 
