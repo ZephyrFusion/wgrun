@@ -14,30 +14,14 @@ wgrun sudo apt update
 
 ## 原理
 
-1. **wgrun-daemon** 常驻运行，负责：
-   - 创建 cgroup `/sys/fs/cgroup/wgrun`；
-   - 将 `sockmark.bpf.o` 中的 `cgroup/sock_create` 程序 attach 到该 cgroup；
-   - 在指定接口（默认 `wg1`）上配置策略路由：
-     - 路由表 `100`：IPv4 和 IPv6 默认路由都指向隧道接口（`default dev wg1`）；
-     - `fwmark 0x4604d76d lookup 100 pref 30000`（IPv4/IPv6 各一条）；
-     - 私有/本地网段（`10/8`、`172.16/12`、`192.168/16`）仍走 `main` 表，不进隧道；
-   - 加载独立的 nftables 表 `inet wgrun`，把带 `mark 0x4604d76d` 的 DNS 请求（UDP/TCP 53）
-     全部 DNAT 到 `1.1.1.1:53`（IPv6 的 DNS 查询 DNAT 到 `[2606:4700:4700::1111]:53`），因此 wgrun 进程无论 `/etc/resolv.conf` 里配的是什么
-     DNS 服务器，实际查询都走隧道出口的 `1.1.1.1`；
-   - 监听 Unix socket `/run/wgrun.sock`；
-   - 当隧道接口被重建（ifindex 变化）时自动重下路由规则。
-2. BPF 程序对所有在该 cgroup 中创建的 socket 设置 `SO_MARK`（默认 `0x4604d76d`），配合 fwmark 策略路由实现分流。
-3. **wgrun** 是一个很小的客户端：
-   - 通过 Unix socket 告诉 daemon “把我的 PID 加入 cgroup”；
-   - daemon 用 `SO_PEERCRED` 校验来者身份并写入 `cgroup.procs`；
-   - 客户端随后 `execvp` 目标命令，子进程自动继承 cgroup 与 eBPF 标记。
+`wgrun` 通过 Unix socket 联系 daemon。daemon 使用 `SO_PEERCRED` 获取调用方 PID，
+将其加入 cgroup v2。客户端随后 `execvp` 执行目标命令，子进程继承 cgroup。
+挂在 `cgroup/sock_create` 上的 eBPF 程序设置新 socket 的 `SO_MARK`，无需 `LD_PRELOAD`。
 
-因为 cgroup 归属是按进程继承的，所以无需 `LD_PRELOAD`，也支持静态链接程序（Go 等）以及
-ICMP/UDP/TCP/QUIC；DNS 请求也随进程走隧道，并被强制指向 `1.1.1.1`。
-
-IPv4 和 IPv6 都走隧道（出口取决于 tunnel 服务端，本机部署下 raye 的 IPv4 `144.34.131.147` /
-IPv6 `2607:8700:5500:9e1::2`）。隧道端不支持 IPv6 时 `AF_INET6` 连接会失败，请用 IPv4；
-非 wgrun 进程的 IPv6 完全不受影响。
+IPv4 和 IPv6 使用相同接口、fwmark、路由表和优先级。两张地址族路由表均设置
+`default dev <iface>`。匹配标记的流量先按 `bypass` 查 `main`，再查隧道表。
+接口重建时 daemon 自动恢复默认路由。启用 DNS 重定向时，独立的 nftables 表仅对
+匹配标记的 UDP/TCP 53 请求做 DNAT；不处理加密 DNS（DoH/DoT）。
 
 ## 构建
 
@@ -65,46 +49,59 @@ sudo install -Dm755 wgrun-daemon /usr/local/lib/wgrun/wgrun-daemon
 sudo install -Dm644 sockmark.bpf.o /usr/local/lib/wgrun/sockmark.bpf.o
 sudo install -Dm755 wgrun /usr/local/bin/wgrun
 
-sudo /usr/local/lib/wgrun/wgrun-daemon
+# 首次安装；已有配置时请勿覆盖
+sudo install -Dm644 wgrun.conf /etc/wgrun.conf
+/usr/local/lib/wgrun/wgrun-daemon --check -c /etc/wgrun.conf
+sudo /usr/local/lib/wgrun/wgrun-daemon -c /etc/wgrun.conf
 ```
 
-通常由进程管理工具（如服务管理器）拉起该 daemon。停止时（SIGTERM/SIGINT）它会删除策略路由、
-卸载 BPF 程序并移除 cgroup。
+运行需要 root、cgroup v2、iproute2、已配置的双栈隧道接口，以及（启用 DNS 重定向时）nftables。
+WireGuard 的 AllowedIPs 应覆盖 `0.0.0.0/0` 和 `::/0`。daemon 会等待接口启用。
 
-## 启动参数
+## 配置
+
+[示例配置](wgrun.conf) 对应全部内置默认值。优先级为 **命令行 > `-c FILE` 指定的 INI > 内置值**，
+与参数顺序无关。不指定 `-c` / `--config` 时不读文件。`--check` 仅验证配置语法和取值，
+不检查系统资源是否可用。更改后请重启服务；更换 fwmark 后需重建旧连接。
+
+| INI | 命令行 | 默认值或说明 |
+| --- | --- | --- |
+| `[network] iface` | `--iface` / `-i` | `wg1`，最长 15 字符 |
+| `fwmark` | `--fwmark` / `-m` | `0x4604d76d`，非零 32 位十进制或十六进制 |
+| `table` | `--table` | `100`，正整数，排除 253–255 |
+| `priority` | `--priority` | `30000`，范围 2–32765；绕行规则使用该值减一 |
+| `[dns] enabled` | `--enable-dns` / `--no-dns` | `true`，关闭只取消重定向，不改变路由 |
+| `ipv4` | `--dns` | `1.1.1.1` |
+| `ipv6` | `--dns6` | `2606:4700:4700::1111` |
+| `[routing] bypass` | `--bypass` | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` |
+| `[instance] cgroup` | `--cgroup` | `/sys/fs/cgroup/wgrun`，必须是 cgroup 根目录的直接子目录 |
+| `socket` | `--socket` | `/run/wgrun.sock`，必须直接位于 `/run` |
+| `nft-table` | `--nft-table` | `wgrun`，字母开头，支持字母、数字、下划线和连字符 |
+
+`bypass` 可混用 IPv4 和 IPv6 网络前缀，最多 128 项；用逗号分隔或多次指定。
+每一配置层首次指定时替换低优先级列表，后续追加；空值 `bypass =` 或 `--bypass ''` 清空。
+例如只绕行两个网段：
 
 ```bash
-sudo /usr/local/lib/wgrun/wgrun-daemon --iface wg0 --fwmark 0x1234
+sudo /usr/local/lib/wgrun/wgrun-daemon -c /etc/wgrun.conf \
+    --bypass 192.168.0.0/16 --bypass fd00::/8
 ```
 
-- `--iface`（`-i`）：隧道接口名，最多 15 个字符，支持字母、数字、`_`、`.`、`-`，不能以 `-` 开头。daemon 等待接口启用。
-- `--fwmark`（`-m`）：非零 32 位无符号整数，支持十进制或 `0x` 前缀的十六进制。请选择未被其他路由策略占用的值。
-- 两项可分别省略，默认值见下表。`--help` 显示用法。
+## 多实例
 
-首次升级需同时安装 daemon 和 BPF 对象。之后修改服务启动参数并重启即可，无需重新编译。
-更换 fwmark 后，旧 socket 仍持有原标记，不再匹配新规则，请重建连接。
+每个实例使用独立的 fwmark、路由表、cgroup、socket 和 nftables 表。示例：
 
-## 路径与默认值
-
-| 项目 | 值 |
-| --- | --- |
-| 隧道接口 | `wg1` |
-| fwmark | `0x4604d76d` |
-| 路由表 | `100` |
-| 规则优先级 | `30000`（本地网段例外 `29001`–`29003`） |
-| DNS | `1.1.1.1:53`（UDP/TCP，DNAT，仅 IPv4） |
-| nftables 表 | `inet wgrun`（退出时删除） |
-| cgroup | `/sys/fs/cgroup/wgrun` |
-| 控制 socket | `/run/wgrun.sock` |
-| BPF 对象 | `/usr/local/lib/wgrun/sockmark.bpf.o` |
-
-除接口和 fwmark 外，其余常量在 `wgrun-daemon.c` 顶部，修改后需重新编译。
+```bash
+sudo /usr/local/lib/wgrun/wgrun-daemon --iface wg2 --fwmark 0x1234 --table 101 \
+    --cgroup /sys/fs/cgroup/wgrun2 --socket /run/wgrun2.sock --nft-table wgrun2
+# 另一个终端
+wgrun --socket /run/wgrun2.sock curl https://example.com
+```
 
 ## 注意
 
-- `wgrun` 客户端与 daemon 之间的控制 socket 权限为 `0666`，即本机任意用户都可把自己的进程
-  放入 cgroup 走隧道；请按需收紧权限或限制访问。
-- daemon 需要 root 权限（创建 cgroup、attach BPF、修改路由/规则）。
-- 私有地址段被强制排除在隧道外；若需要让私有地址走隧道，需自行修改 `setup_routes()`。
-- DNS 拦截依赖 `nft`（nftables）；没有 nft 时 daemon 会启动失败。若只想保留隧道而不改 DNS，
-  可跳过 `setup_dns()`。
+- 控制 socket 权限为 `0666`，本机任意用户都能把自己的进程放入该 cgroup。
+- 请选择专用且未占用的资源。使用 SIGTERM/SIGINT 正常退出以清理规则，避免 SIGKILL
+  遗留路由和 nftables 表导致重启失败。此工具不保证隧道中断时阻断直连。
+- 测试：`make && bash tests/config.sh`；`sudo bash tests/netns.sh` 在隔离网络命名空间中
+  测试路由、DNS 和清理逻辑，需要 Python 3、nftables 和创建临时 cgroup 的权限。

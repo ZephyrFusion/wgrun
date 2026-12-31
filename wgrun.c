@@ -13,8 +13,13 @@ int main(int argc, char **argv)
     int i = 1;
     if (i < argc && strcmp(argv[i], "--") == 0)
         i++;
-    if (i >= argc) {
-        fprintf(stderr, "usage: wgrun COMMAND [ARG...]\n");
+    const char *path = SOCK_PATH;
+    if (i + 1 < argc && !strcmp(argv[i], "--socket")) {
+        path = argv[i + 1];
+        i += 2;
+    }
+    if (i >= argc || !*path || strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        fprintf(stderr, "usage: wgrun [--socket PATH] COMMAND [ARG...]\n");
         return 2;
     }
 
@@ -26,10 +31,10 @@ int main(int argc, char **argv)
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, SOCK_PATH, sizeof(addr.sun_path) - 1);
+    strcpy(addr.sun_path, path);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         fprintf(stderr, "wgrun: cannot connect to %s: %s (is wgrun service running?)\n",
-                SOCK_PATH, strerror(errno));
+                path, strerror(errno));
         return 1;
     }
 
