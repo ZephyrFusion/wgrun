@@ -21,7 +21,7 @@ wgrun sudo apt update
 IPv4 和 IPv6 使用相同接口、fwmark、路由表和优先级。两张地址族路由表均设置
 `default dev <iface>`。匹配标记的流量先按 `bypass` 查 `main`，再查隧道表。
 接口重建时 daemon 自动恢复默认路由。启用 DNS 重定向时，独立的 nftables 表仅对
-匹配标记的 UDP/TCP 53 请求做 DNAT；不处理加密 DNS（DoH/DoT）。
+匹配标记的 UDP/TCP 53 请求做 DNAT，`127.0.0.0/24` 和 `::1` 直连本机解析器；不处理加密 DNS（DoH/DoT）。
 
 ## 构建
 

@@ -173,6 +173,8 @@ static int setup_dns(void)
             "table inet %s {\n"
             "    chain dns_out {\n"
             "        type nat hook output priority -100; policy accept;\n"
+            "        ip daddr 127.0.0.0/24 return\n"
+            "        ip6 daddr ::1 return\n"
             "        meta mark 0x%x meta nfproto ipv4 udp dport 53 dnat ip to %s:53\n"
             "        meta mark 0x%x meta nfproto ipv4 tcp dport 53 dnat ip to %s:53\n"
             "        meta mark 0x%x meta nfproto ipv6 udp dport 53 dnat ip6 to [%s]:53\n"
